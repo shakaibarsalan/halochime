@@ -301,7 +301,10 @@ def use_realtime(runtime: RuntimeConfig) -> bool:
     if runtime.mode != "voice" or runtime.agent.voice.engine != "realtime" or not os.environ.get("OPENAI_API_KEY"):
         return False
     if time.monotonic() - float(_openai_health["checked_at"]) > REALTIME_PROBE_EVERY_S:
-        refresh_openai_health()  # in the background; this call uses the last result
+        # A stale "ok" is not good enough (2 Dec: an idle process checked OpenAI hours before the call,
+        # the credit ran out meanwhile, and the call went silent). Check now, before choosing the engine:
+        # one tiny request, about 0.3 s. The idle watch below keeps this rare.
+        refresh_openai_health(block=True)
     return bool(_openai_health["ok"])
 
 
@@ -862,9 +865,19 @@ def goodbye_is_doubtful(text: str) -> bool:
 VAD_MIN_SILENCE_S = 0.3
 
 
+def _watch_openai_while_idle() -> None:
+    """Keeps the OpenAI check fresh in a waiting process, so a call rarely waits for one."""
+    while True:
+        time.sleep(REALTIME_PROBE_EVERY_S * 0.9)
+        refresh_openai_health(block=True)
+
+
 def prewarm(proc: JobProcess) -> None:
     proc.userdata["vad"] = silero.VAD.load(min_silence_duration=VAD_MIN_SILENCE_S)
     refresh_openai_health(block=True)
+    import threading
+
+    threading.Thread(target=_watch_openai_while_idle, name="talkfront-openai-watch", daemon=True).start()
 
 
 # shutdown_process_timeout: the final flush + /end need a few seconds after the room closes.

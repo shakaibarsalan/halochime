@@ -42,6 +42,22 @@ def test_use_realtime_needs_voice_mode_key_and_healthy_openai(monkeypatch: pytes
     assert agent_mod.use_realtime(_runtime(voice=realtime)) is False
 
 
+def test_a_stale_openai_check_is_redone_before_choosing_the_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 2 Dec: an idle process had checked hours earlier ("ok"), the credit ran out, the call went silent.
+    realtime = {"engine": "realtime", "realtimeModel": "gpt-realtime-2.1-mini", "realtimeVoice": "marin"}
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setitem(agent_mod._openai_health, "ok", True)
+    monkeypatch.setitem(agent_mod._openai_health, "checked_at", 0.0)  # long ago
+    monkeypatch.setitem(agent_mod._openai_health, "running", False)
+    calls: list[int] = []
+    monkeypatch.setattr(agent_mod, "_probe_openai", lambda: calls.append(1) or False)
+    assert agent_mod.use_realtime(_runtime(voice=realtime)) is False  # the fresh answer, not the old "ok"
+    assert calls == [1]
+    # Now fresh: no second check for the next call.
+    assert agent_mod.use_realtime(_runtime(voice=realtime)) is False
+    assert calls == [1]
+
+
 def test_fallback_chain_uses_only_providers_with_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     built: list[tuple[str, str]] = []
     monkeypatch.setattr(agent_mod, "_llm_for", lambda p, m, t: built.append((p, m)) or object())
