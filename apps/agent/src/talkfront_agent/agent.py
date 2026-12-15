@@ -84,15 +84,17 @@ from .transcript import TranscriptBuffer, describe_tool_call
 logger = logging.getLogger("talkfront.agent")
 
 DEFAULT_LLM_MODELS = {"anthropic": "claude-haiku-5-5", "groq": "openai/gpt-oss-20b", "openai": "gpt-4o-mini"}
-# Backups after the agent's own model, fastest first (first words measured from the server: Groq
-# 0.2-0.6 s, GPT-4o mini 0.9 s, Gemini flash-lite 1-1.8 s). A model is used only if its key is set.
-# Each Groq model has its own tokens-per-minute limit (free tier: 8k), so they back each other up.
+# Backups after the agent's own model. A model is used only if its key is set. Gemini flash-lite
+# comes first (about 1 s to the first words): Groq's free tier allows 8k tokens a minute per model
+# and one voice turn asks for 3-4k, so in a call all Groq models hit the limit within a few turns,
+# and every model tried before a working one adds to the visitor's wait (15 Dec: replies came late
+# or not at all while OpenAI had no credit). The other Groq models and GPT-4o mini follow.
 FALLBACK_MODELS: list[tuple[str, str]] = [
+    ("gemini", "gemini-3.5-flash-lite"),
     ("groq", "openai/gpt-oss-20b"),
     ("groq", "qwen/qwen3.8-27b"),
     ("groq", "openai/gpt-oss-120b"),
     ("openai", "gpt-4o-mini"),
-    ("gemini", "gemini-3.5-flash-lite"),
 ]
 _PROVIDER_KEYS = {"groq": "GROQ_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"

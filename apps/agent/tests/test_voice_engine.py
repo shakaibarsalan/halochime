@@ -76,7 +76,8 @@ def test_fallback_chain_uses_only_providers_with_keys(monkeypatch: pytest.Monkey
     built.clear()
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     agent_mod.build_llm(_runtime(llm={"provider": "openai", "model": "gpt-4o-mini", "temperature": 0.4}))
-    assert built[0] == ("openai", "gpt-4o-mini") and built[-1] == ("gemini", "gemini-3.5-flash-lite")
+    # Gemini is the first backup: it has room when the Groq models hit their per-minute limits.
+    assert built[0] == ("openai", "gpt-4o-mini") and built[1] == ("gemini", "gemini-3.5-flash-lite")
     assert built.count(("openai", "gpt-4o-mini")) == 1
 
 
