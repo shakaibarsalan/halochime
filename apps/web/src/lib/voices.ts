@@ -234,3 +234,10 @@ export const AUDIO_EXTENSIONS: Record<string, string> = {
 
 export const CLONE_CONSENT_TEXT =
   "This is my own voice, or the person whose voice this is has given me permission to clone it for our support agent. I will not use it to imitate anyone else.";
+
+/** Realtime voices that are men's (agent-defaults.ts); the others are women's. */
+const MALE_REALTIME_VOICES = new Set(["cedar", "ash", "verse", "echo", "ballad"]);
+
+export function realtimeVoiceGender(name: string): "female" | "male" {
+  return MALE_REALTIME_VOICES.has(name) ? "male" : "female";
+}

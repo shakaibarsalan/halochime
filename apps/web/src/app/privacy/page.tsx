@@ -156,8 +156,12 @@ export default function PrivacyPage() {
         </H2>
         <P>
           <B>We don&apos;t record or store the audio of voice calls.</B> During a call, the visitor&apos;s voice travels through
-          LiveKit to the speech services that listen and answer (OpenAI and Deepgram), which turn it into text and speech as
+          LiveKit to the speech services that listen and answer (OpenAI, Google or Deepgram), which turn it into text and speech as
           the call happens. What we save is the text transcript.
+        </P>
+        <P>
+          The demo agent on our own website can run on Google&apos;s free Gemini service. Google may use what is said there to
+          improve its products, so please don&apos;t share anything private in the demo.
         </P>
         <P>
           The widget only uses the microphone after the visitor starts a voice call and allows it in their browser. Visitors
@@ -222,8 +226,8 @@ export default function PrivacyPage() {
             ["Anthropic", "Text replies, only for agents set to a Claude model.", "Conversation text and matching parts of your knowledge."],
             [
               "Google",
-              "Sign in with Google (if you choose it). Gmail sends our emails. Gemini can stand in as a backup text model.",
-              "Your Google sign-in; email addresses and email content; conversation text when Gemini is used.",
+              "Sign in with Google (if you choose it). Gmail sends our emails. Gemini is the voice of our own website's demo agent, and can stand in as a backup text model.",
+              "Your Google sign-in; email addresses and email content; call audio in our demo; conversation text when Gemini is used.",
             ],
             ["GitHub", "Stores our nightly database backups, which are encrypted before they leave our server.", "Encrypted backup files only."],
           ]}

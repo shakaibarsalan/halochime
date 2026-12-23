@@ -98,7 +98,12 @@ export function SiteFooter() {
             </Link>
           ))}
         </nav>
-        <p>© {year} Halochime</p>
+        <p>
+          © {year} Halochime · Built by{" "}
+          <a href="https://shakaib.dev/" target="_blank" rel="author noopener" className={cx("rounded hover:text-slate-900", focusLight)}>
+            Shakaib Arsalan
+          </a>
+        </p>
       </div>
     </footer>
   );

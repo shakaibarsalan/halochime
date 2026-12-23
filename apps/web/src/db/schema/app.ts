@@ -123,6 +123,26 @@ export const agentImages = pgTable("agent_images", {
   updatedAt: updatedAt(),
 });
 
+/**
+ * The greeting of an agent as ready-made speech (lib/widget/greeting-audio.ts). Made once per greeting and
+ * voice and kept, so the widget always has it, also when the speech service is busy or over its limit.
+ */
+export const greetingAudio = pgTable(
+  "greeting_audio",
+  {
+    /** greetingAudioVersion(): changes with the text and the voice. */
+    version: text("version").primaryKey(),
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    contentType: text("content_type").notNull(),
+    /** The audio, base64. A few hundred KB. */
+    data: text("data").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("greeting_audio_agent_idx").on(t.agentId)],
+);
+
 export const knowledgeSources = pgTable(
   "knowledge_sources",
   {

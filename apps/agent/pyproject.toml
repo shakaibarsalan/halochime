@@ -15,6 +15,7 @@ dependencies = [
     "livekit-plugins-groq==1.8.6",
     "livekit-plugins-elevenlabs==1.8.6",
     "livekit-plugins-cartesia==1.8.6",
+    "livekit-plugins-google==1.8.6",
 ]
 
 [dependency-groups]

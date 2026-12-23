@@ -12,8 +12,9 @@ import { apiError } from "@/lib/http";
 import { checkInternalAuth } from "@/lib/internal-auth";
 import { sttLanguage } from "@/lib/languages";
 import { continueOpener } from "@/lib/earlier-chat";
-import { buildSystemPrompt, helpOpener } from "@/lib/prompt";
-import { cloneIdOf, runtimeVoice, speaksManyLanguages } from "@/lib/voices";
+import { knowledgeForPrompt } from "@/lib/knowledge/prompt-text";
+import { buildLivePrompt, buildSystemPrompt, helpOpener, type PromptInput } from "@/lib/prompt";
+import { cloneIdOf, realtimeVoiceGender, runtimeVoice, speaksManyLanguages } from "@/lib/voices";
 import { conversationSnapshot } from "@/lib/versions/server";
 import { applySnapshot } from "@/lib/versions/snapshot";
 import { loadPageHelp } from "@/lib/widget/page-help";
@@ -47,7 +48,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ conversationId:
   const integrationTools = await loadIntegrationTools(c.organizationId, a.id, businessActions.map((x) => x.name));
   const actions = [...businessActions, ...integrationTools];
   const verified = c.visitorVerified;
-  const [pageHelp, [offer], earlierChat] = await Promise.all([
+  const [pageHelp, [offer], earlierChat, knowledge] = await Promise.all([
     loadPageHelp(a.id),
     db
       .select({ reason: conversationHelpOffers.reason, message: conversationHelpOffers.message })
@@ -56,6 +57,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ conversationId:
       .limit(1),
     // The visitor switched between typing and talking: what was said before (may wait ~2 s for it).
     c.continuedFromId ? loadEarlierChat(c) : Promise.resolve([]),
+    c.mode === "voice" ? knowledgeForPrompt(c.organizationId, a.id) : Promise.resolve(null),
   ]);
   const helpOffer = offer ? { reason: offer.reason, message: offer.message } : null;
 
@@ -70,6 +72,35 @@ export async function GET(req: Request, ctx: { params: Promise<{ conversationId:
     : [];
   const voice = runtimeVoice(a.ttsVoice, a.language, clone ?? null);
 
+  const promptInput: PromptInput = {
+    businessName,
+    agentName: a.name,
+    persona: a.persona,
+    instructions: a.instructions,
+    language: a.language,
+    mode: c.mode,
+    // ElevenLabs, Cartesia and cloned voices speak many languages, like the realtime ones.
+    voiceEngine: speaksManyLanguages(a.ttsVoice) ? "realtime" : "classic",
+    handoffEnabled: a.handoffEnabled,
+    // Phone calls (LiveKit SIP) get the phone prompt; widget conversations get exactly the old one.
+    ...(c.channel === "phone" ? { channel: "phone" as const } : {}),
+    visitor: {
+      ...(c.channel === "phone" ? { phone: c.visitorId } : {}),
+      name: c.visitorName,
+      email: c.visitorEmail,
+      verified,
+      attributes: verified ? (c.visitorAttributes ?? {}) : {},
+    },
+    page: { url: c.pageUrl, title: c.pageTitle },
+    actions: actions.map((x) => ({ name: x.name, description: x.description })),
+    ask: readCollectFields(a.collectFields)
+      .filter((f) => f.ask)
+      .map((f) => ({ label: f.label, description: f.description, options: f.options })),
+    pageGuide: pageHelp.pageGuide,
+    helpOffer,
+    earlierChat,
+  };
+
   const body: RuntimeConfig = {
     conversationId: c.id,
     mode: c.mode,
@@ -77,34 +108,15 @@ export async function GET(req: Request, ctx: { params: Promise<{ conversationId:
       id: a.id,
       name: a.name,
       greeting: a.greeting,
-      systemPrompt: buildSystemPrompt({
-        businessName,
-        agentName: a.name,
-        persona: a.persona,
-        instructions: a.instructions,
-        language: a.language,
-        mode: c.mode,
-        // ElevenLabs, Cartesia and cloned voices speak many languages, like the realtime ones.
-        voiceEngine: speaksManyLanguages(a.ttsVoice) ? "realtime" : "classic",
-        handoffEnabled: a.handoffEnabled,
-        // Phone calls (LiveKit SIP) get the phone prompt; widget conversations get exactly the old one.
-        ...(c.channel === "phone" ? { channel: "phone" as const } : {}),
-        visitor: {
-          ...(c.channel === "phone" ? { phone: c.visitorId } : {}),
-          name: c.visitorName,
-          email: c.visitorEmail,
-          verified,
-          attributes: verified ? (c.visitorAttributes ?? {}) : {},
-        },
-        page: { url: c.pageUrl, title: c.pageTitle },
-        actions: actions.map((x) => ({ name: x.name, description: x.description })),
-        ask: readCollectFields(a.collectFields)
-          .filter((f) => f.ask)
-          .map((f) => ({ label: f.label, description: f.description, options: f.options })),
-        pageGuide: pageHelp.pageGuide,
-        helpOffer,
-        earlierChat,
-      }),
+      systemPrompt: buildSystemPrompt(promptInput),
+      ...(c.mode === "voice" && voice.engine === "realtime"
+        ? {
+            live: {
+              prompt: buildLivePrompt({ ...promptInput, knowledge, voiceGender: realtimeVoiceGender(voice.realtimeVoice) }),
+              knowledgeComplete: knowledge !== null,
+            },
+          }
+        : {}),
       stt: { provider: "deepgram", model: a.sttModel, language: sttLanguage(a.language) },
       llm: { provider: llmProvider(a.llmModel), model: a.llmModel, temperature: a.temperature },
       tts: { provider: "deepgram", voice: voice.deepgramVoice },

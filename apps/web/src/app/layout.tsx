@@ -17,6 +17,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(appUrl()),
   title: { default: "Halochime", template: "%s · Halochime" },
   description: "A voice-first support agent for your website. Visitors just talk; it answers from your own knowledge.",
+  authors: [{ name: "Muhammad Shakaib Arsalan", url: "https://shakaib.dev/" }],
   openGraph: { type: "website", siteName: "Halochime" },
   twitter: { card: "summary_large_image" },
 };

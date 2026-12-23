@@ -157,6 +157,15 @@ class VoiceConfig:
 
 
 @dataclass(frozen=True)
+class LivePrompt:
+    """The prompt a realtime voice runs with (see buildLivePrompt in the web app)."""
+
+    prompt: str
+    # The whole knowledge base is in the prompt: nothing to search for.
+    knowledge_complete: bool = False
+
+
+@dataclass(frozen=True)
 class AgentRuntime:
     id: str
     name: str
@@ -170,6 +179,8 @@ class AgentRuntime:
     voice: VoiceConfig = field(default_factory=VoiceConfig)
     # "No dashes in replies" (dashes.py): em dashes and spaced en dashes become commas.
     no_dashes: bool = False
+    # The prompt for realtime voices. None: they use system_prompt.
+    live: LivePrompt | None = None
 
 
 AttributeValue = str | int | float | bool
@@ -303,6 +314,7 @@ def parse_runtime_config(data: Any) -> RuntimeConfig:
             handoff_enabled=handoff,
             voice=_parse_voice(agent.get("voice")),
             no_dashes=agent.get("noDashes") is True,
+            live=_parse_live(agent.get("live")),
         ),
         visitor=VisitorInfo(
             id=_nullable_str(visitor, "id", "visitor"),
@@ -326,6 +338,13 @@ def _parse_continuation(value: Any) -> Continuation | None:
     if not isinstance(opener, str) or not opener.strip():
         return None
     return Continuation(opener=opener)
+
+
+def _parse_live(value: Any) -> LivePrompt | None:
+    """Lenient: an older web app sends nothing, and then realtime voices use the normal prompt."""
+    if not isinstance(value, dict) or not isinstance(value.get("prompt"), str) or not value["prompt"].strip():
+        return None
+    return LivePrompt(prompt=value["prompt"], knowledge_complete=value.get("knowledgeComplete") is True)
 
 
 def _parse_help_offer(value: Any) -> HelpOffer | None:

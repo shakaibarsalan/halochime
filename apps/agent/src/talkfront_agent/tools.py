@@ -93,6 +93,10 @@ def email_for_voice(email: str) -> str:
     return f"{_spell(local)}, at, {_SPOKEN_DOMAINS.get(domain) or _spell(domain)}"
 
 
+# People say long numbers in groups, and a pause between two can end their turn early.
+MIN_PHONE_DIGITS = 9
+
+
 def phone_for_voice(phone: str) -> str:
     """'0303 2862895' -> '0 3 0 3, 2 8 6, 2 8 9 5'."""
     digits = re.sub(r"\D", "", phone)
@@ -110,6 +114,14 @@ def voice_readback(request: HandoffRequest) -> str:
         parts.append(f"Your phone number is {phone_for_voice(request['phone'])}.")
     parts.append(f"Your message: {request['message']}.")
     return " ".join(parts)
+
+
+def contact_readback(request: HandoffRequest) -> str:
+    """Only the parts that are easily misheard, spelled the way they are said out loud."""
+    said = [email_for_voice(request["email"])] if request.get("email") else []
+    if request.get("phone"):
+        said.append(phone_for_voice(request["phone"]))
+    return "; ".join(said)
 
 
 async def search_formatted(api: TalkfrontApi, conversation_id: str, query: str) -> str | None:
@@ -135,8 +147,11 @@ def build_tools(
     turns: TurnCounter,
     draft: HandoffDraft | None = None,
     page: tuple[PageContext, SendPoint] | None = None,
+    *,
+    live: bool = False,
 ) -> list[FunctionTool | RawFunctionTool]:
-    """`page`: the page guide's context and sender, only when the business turned the page guide on."""
+    """`page`: the page guide's context and sender, only when the business turned the page guide on.
+    `live`: a realtime voice on the live prompt, which reads details back in its own words."""
     conversation_id = runtime.conversation_id
     handoff_hint = " and offer to connect them with a human." if runtime.agent.handoff_enabled else "."
 
@@ -164,6 +179,7 @@ def build_tools(
     if runtime.agent.handoff_enabled:
         visitor = runtime.visitor
         draft = draft or HandoffDraft(turns)
+        short_numbers: set[str] = set()
 
         @function_tool
         async def request_human(
@@ -197,7 +213,21 @@ def build_tools(
                 return "Ask the visitor what they need help with, then call request_human again with that as the message."
             if not request.get("email") and not request.get("phone"):
                 return "Ask the visitor for an email address or phone number first, then call request_human again."
+            digits = re.sub(r"\D", "", request.get("phone") or "")
+            if live and 0 < len(digits) < MIN_PHONE_DIGITS and digits not in short_numbers:
+                short_numbers.add(digits)  # asked once: if they say that's all of it, it is
+                return (
+                    f"Not prepared: the phone number has only {len(digits)} digits ({phone_for_voice(digits)}), so part of it "
+                    "was probably missed. Say what you got and ask for the rest, then call request_human again."
+                )
             draft.prepare(request)
+            if live:
+                return (
+                    f"Prepared, not sent yet: {format_handoff(request)}. Check it with them the way a person would, in "
+                    f'the language of the call: say the contact detail back clearly (as "{contact_readback(request)}") '
+                    "and ask if that's right. You don't need to repeat the message itself. When they say yes, call "
+                    "confirm_message. If they correct it, call request_human again with the fix."
+                )
             if runtime.mode == "voice":
                 return (
                     f'Not sent yet. Say this read-back word for word, then ask if it is correct: "{voice_readback(request)}" '
@@ -227,6 +257,11 @@ def build_tools(
                     "try again in a moment or use the business's other contact options."
                 )
             logger.info("handoff requested")
+            if live:
+                return (
+                    "Sent. Tell them in a few words that you've passed it on and the team will get back to them. Don't "
+                    "say when (not even \"soon\") or how, and don't end the call: they may have more to ask."
+                )
             return (
                 "Sent: the team has the message. Tell the visitor briefly that the team will get "
                 "back to them. Don't promise when or how: no 'shortly', 'soon' or 'today'."

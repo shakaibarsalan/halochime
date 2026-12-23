@@ -59,7 +59,7 @@ from .api import (
     parse_dispatch_metadata,
 )
 from .dashes import clean_dash_stream, clean_dashes
-from . import greeting_cache
+from . import gemini_live, greeting_cache
 from . import aec
 from .echo import EchoGuard, began_at, script_of, spoken_duration
 from .lifecycle import EndReason, HandoffDraft, OnceGuard, TurnCounter
@@ -77,6 +77,7 @@ from .takeover import (
     parse_staff_command,
     released_note_for_model,
 )
+from .roman import romanize, romanize_stream
 from .page_guide import TOPIC_PAGE, TOPIC_POINT, PageContext, instructions_with_page, read_capped
 from .tools import build_tools, search_formatted
 from .transcript import TranscriptBuffer, describe_tool_call
@@ -116,6 +117,8 @@ GOODBYE_TEXT = (
     "We've reached the time limit for this conversation. Thanks for chatting with us, goodbye!"
 )
 GOODBYE_PLAYOUT_TIMEOUT_S = 20.0
+# How long the goodbye may take to start after end_call.
+GOODBYE_START_TIMEOUT_S = 5.0
 # After the agent's goodbye has played, wait this long before closing so the last word isn't cut.
 GOODBYE_GRACE_S = 0.6
 # end_call waits at most this long for the visitor's latest words to be transcribed (realtime).
@@ -297,7 +300,27 @@ def build_tts(runtime: RuntimeConfig):  # type: ignore[no-untyped-def]
     return tts_mod.FallbackAdapter([primary, fallback], max_retry_per_tts=1)
 
 
+# Which realtime model takes a call, best first (REALTIME_ENGINES env). The first healthy one is used;
+# with none, the call uses the classic pipeline (English voice only).
+REALTIME_ENGINES_DEFAULT = "gemini,openai"
+
+
+def realtime_engine(runtime: RuntimeConfig, organization_id: str = "") -> str | None:
+    """"gemini", "openai", or None for the classic pipeline."""
+    if provider_voice_for(runtime) is not None:
+        return None  # an ElevenLabs or Cartesia voice speaks through the classic pipeline
+    if runtime.mode != "voice" or runtime.agent.voice.engine != "realtime":
+        return None
+    for name in (os.environ.get("REALTIME_ENGINES") or REALTIME_ENGINES_DEFAULT).split(","):
+        if name.strip() == "gemini" and gemini_live.allowed_for(organization_id) and gemini_live.healthy():
+            return "gemini"
+        if name.strip() == "openai" and use_realtime(runtime):
+            return "openai"
+    return None
+
+
 def use_realtime(runtime: RuntimeConfig) -> bool:
+    """Whether OpenAI's realtime model can take this call."""
     if provider_voice_for(runtime) is not None:
         return False  # an ElevenLabs or Cartesia voice speaks through the classic pipeline
     if runtime.mode != "voice" or runtime.agent.voice.engine != "realtime" or not os.environ.get("OPENAI_API_KEY"):
@@ -394,9 +417,12 @@ class TalkfrontAgent(Agent):
         realtime: bool = False,
         echo: EchoGuard | None = None,
         no_dashes: bool = False,
+        no_hindi_script: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        # Captions never in Hindi script, which Urdu speakers can't read (roman.py).
+        self._no_hindi_script = no_hindi_script
         # "No dashes in replies": the text the visitor sees (and the saved transcript) has none.
         self._no_dashes = no_dashes
         self._api = api
@@ -559,6 +585,8 @@ class TalkfrontAgent(Agent):
 
     async def transcription_node(self, text, model_settings):  # type: ignore[no-untyped-def]
         stream = Agent.default.transcription_node(self, text, model_settings)
+        if self._no_hindi_script:
+            stream = romanize_stream(str(d) async for d in stream)
         if self._no_dashes:
             stream = clean_dash_stream(str(d) async for d in stream)
         async for delta in stream:
@@ -693,8 +721,13 @@ def reply_played_s(metrics: llm.chat_context.MetricsReport | None) -> float | No
     return None
 
 
-def build_session(runtime: RuntimeConfig, proc: JobProcess, *, realtime: bool = False) -> AgentSession:
+def build_session(
+    runtime: RuntimeConfig, proc: JobProcess, *, realtime: bool = False, gemini: bool = False
+) -> AgentSession:
     agent_cfg = runtime.agent
+    if gemini:
+        # Gemini hears the visitor itself and decides when they have finished or talk over the agent.
+        return AgentSession(llm=gemini_live.build_model(agent_cfg.voice.realtime_voice, agent_cfg.voice.vocabulary))
     if realtime:
         if realtime_turn_spec() != "livekit":
             return AgentSession(llm=build_realtime_model(runtime))
@@ -867,28 +900,50 @@ def goodbye_is_doubtful(text: str) -> bool:
 VAD_MIN_SILENCE_S = 0.3
 
 
-def _watch_openai_while_idle() -> None:
-    """Keeps the OpenAI check fresh in a waiting process, so a call rarely waits for one."""
+def _watch_voices_while_idle() -> None:
+    """Keeps the realtime voices' checks fresh in a waiting process, so a call rarely waits for one."""
     while True:
         time.sleep(REALTIME_PROBE_EVERY_S * 0.9)
+        gemini_live.refresh_health()
         refresh_openai_health(block=True)
 
 
 def prewarm(proc: JobProcess) -> None:
     proc.userdata["vad"] = silero.VAD.load(min_silence_duration=VAD_MIN_SILENCE_S)
-    refresh_openai_health(block=True)
     import threading
 
-    threading.Thread(target=_watch_openai_while_idle, name="talkfront-openai-watch", daemon=True).start()
+    if os.environ.get("GEMINI_API_KEY"):
+        gemini_live.preload()
+
+    checks = [
+        threading.Thread(target=check, daemon=True)
+        for check in (gemini_live.refresh_health, lambda: refresh_openai_health(block=True))
+    ]
+    for check in checks:
+        check.start()
+    for check in checks:
+        check.join()
+    threading.Thread(target=_watch_voices_while_idle, name="talkfront-voice-watch", daemon=True).start()
 
 
 # shutdown_process_timeout: the final flush + /end need a few seconds after the room closes.
 # Starting a job process (plugins, onnxruntime, Silero) can take over 10 s on Windows; the default
 # 10 s initialize timeout made the first spawn fail and retry.
-# load_threshold: LiveKit's 0.7 marked this 2-core server "full" during a single call's CPU spikes (5 Nov),
-# and a visitor tapping Talk then would wait for a worker; there is only one.
+# How many conversations this worker takes at once (MAX_CONVERSATIONS env). LiveKit's own measure is the
+# CPU, and one call starting on this small server spiked it over the limit: the only worker was then
+# marked full, and the next visitor waited for an agent (5 Nov, 12 Dec). Counting calls is steady.
+MAX_CONVERSATIONS_DEFAULT = 12
+
+
+def _load(worker: AgentServer) -> float:
+    limit = os.environ.get("MAX_CONVERSATIONS", "")
+    return len(worker.active_jobs) / (int(limit) if limit.isdigit() and int(limit) > 0 else MAX_CONVERSATIONS_DEFAULT)
+
+
 server = AgentServer(
-    setup_fnc=prewarm, shutdown_process_timeout=25.0, initialize_process_timeout=30.0, load_threshold=0.9
+    setup_fnc=prewarm, shutdown_process_timeout=25.0, initialize_process_timeout=30.0,
+    # Calls that start together each find a ready process, instead of one waiting seconds for a new one.
+    num_idle_processes=3, load_fnc=_load, load_threshold=0.99,
 )
 
 
@@ -967,6 +1022,8 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(finalize)
 
+    # Which live voice has room right now is checked while the call's settings are fetched, so it costs no time.
+    voice_check = asyncio.ensure_future(asyncio.to_thread(gemini_live.healthy)) if meta.mode == "voice" else None
     try:
         runtime = await api.get_runtime(meta.conversation_id)
     except InternalApiError as e:
@@ -979,12 +1036,24 @@ async def entrypoint(ctx: JobContext) -> None:
         logger.warning("dispatch mode %s differs from runtime mode %s; using runtime", meta.mode, runtime.mode)
 
     last_visitor_text = {"text": "", "previous": ""}
-    realtime = use_realtime(runtime)
-    session = build_session(runtime, ctx.proc, realtime=realtime)
+    agent_spoke_at = {"t": 0.0}
+    heard_now = {"text": ""}  # Gemini: the visitor's words so far in the current turn
+    if voice_check is not None:
+        await voice_check
+    engine = realtime_engine(runtime, meta.organization_id)
+    realtime = engine is not None
+    gemini = engine == "gemini"
+    session = build_session(runtime, ctx.proc, realtime=realtime, gemini=gemini)
+    # Realtime voices get their own, shorter prompt with the whole knowledge base in it (when it fits):
+    # they answer at once instead of searching, and talk like a person instead of reading results.
+    live = runtime.agent.live if realtime else None
+    prompt = live.prompt if live is not None else runtime.agent.system_prompt
+    knows_everything = live is not None and live.knowledge_complete
+    no_hindi_script = gemini and not gemini_live.writes_hindi(runtime.agent.stt.language)
     chosen_voice = None if realtime else provider_voice_for(runtime, quiet=True)
     logger.info(
         "voice engine: %s",
-        "realtime" if realtime
+        f"realtime ({engine})" if realtime
         else f"classic ({chosen_voice.provider} voice)" if chosen_voice is not None
         else "classic" if runtime.mode == "voice" else "text",
     )
@@ -995,6 +1064,15 @@ async def entrypoint(ctx: JobContext) -> None:
         if realtime:
             return session.generate_reply(instructions=f'Say exactly this, word for word, and nothing else: "{text}"')
         return session.say(text, allow_interruptions=allow_interruptions)
+
+    def speak_naturally(what: str, fixed: str, *, allow_interruptions: bool = True):  # type: ignore[no-untyped-def]
+        """A line the agent says on its own (a check-in, a goodbye). Realtime voices put it in their own
+        words, in the language of the call; the other voices say the fixed English sentence."""
+        if live is None:
+            return speak(fixed, allow_interruptions=allow_interruptions)
+        return session.generate_reply(
+            instructions=f"(Note for you, not said by the visitor.) {what} Use the language of this call. Say only that."
+        )
 
     turns = TurnCounter()
     activity = {"any": time.monotonic(), "user": time.monotonic()}
@@ -1050,12 +1128,19 @@ async def entrypoint(ctx: JobContext) -> None:
     @session.on("agent_state_changed")
     def _on_agent_state_for_echo(ev) -> None:  # type: ignore[no-untyped-def]
         echo.set_agent_speaking(ev.new_state == "speaking")
-        if realtime and ev.old_state == "speaking" and echo.visitor_silent_while_agent_spoke():
+        if ev.old_state == "speaking":
+            agent_spoke_at["t"] = time.monotonic()
+        if realtime and not gemini and ev.old_state == "speaking" and echo.visitor_silent_while_agent_spoke():
             _clear_echo_audio()
 
     def _on_echo() -> None:
         # A sentence of echo, and the visitor said nothing lately: the held audio is only echo.
-        if realtime and time.time() - echo.last_visitor_words_at > ECHO_CLEAR_AFTER_S and not echo.visitor_loud_now():
+        if (
+            realtime
+            and not gemini
+            and time.time() - echo.last_visitor_words_at > ECHO_CLEAR_AFTER_S
+            and not echo.visitor_loud_now()
+        ):
             _clear_echo_audio()
 
     @session.on("agent_state_changed")
@@ -1132,6 +1217,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
     async def _remember(role: str, text: str, *, answer_after: bool = False) -> None:
         """Adds a line to the model's chat history (it reads it once the AI answers again)."""
+        if gemini and role == "system":
+            # Gemini Live takes no system lines in the history.
+            role, text = "user", f"(Note for you, not said by the visitor: {text})"
         async with history_lock:
             updated = agent.chat_ctx.copy()
             updated.add_message(role=role, content=text)  # type: ignore[arg-type]
@@ -1269,12 +1357,28 @@ async def entrypoint(ctx: JobContext) -> None:
                 unanswered["visitor"] = True
             # A team member's words spoken by the agent's voice were saved as "staff" already.
             staff_words = item.role == "assistant" and desk.claim_spoken()
+            if text and no_hindi_script:
+                text = romanize(text)
             if text and item.role == "assistant" and not staff_words and runtime.agent.no_dashes:
                 text = clean_dashes(text)  # usually already clean (transcription_node); this makes sure
             if text and not staff_words:
                 transcript.add(item.role, text, created_at)
             if item.metrics:
                 _log_turn_latency(item.metrics, _LATENCY_KEYS if item.role == "assistant" else _VISITOR_TURN_KEYS)
+
+    if gemini:
+        @session.on("user_input_transcribed")
+        def _on_heard(ev) -> None:  # type: ignore[no-untyped-def]
+            # Gemini finishes the visitor's transcript only after its own reply. A tool call in between
+            # (end_call on "bye") must already know what they said.
+            if (ev.transcript or "").strip():
+                _touch(by_user=True)
+                heard_now["text"] = ev.transcript.strip()
+
+        @session.on("error")
+        def _on_voice_error(ev) -> None:  # type: ignore[no-untyped-def]
+            if not getattr(getattr(ev, "error", None), "recoverable", True):
+                gemini_live.mark_failed()
 
     @session.on("function_tools_executed")
     def _on_tools(ev: FunctionToolsExecutedEvent) -> None:
@@ -1304,6 +1408,20 @@ async def entrypoint(ctx: JobContext) -> None:
     end_call_blocked_at_turn = -1
     end_call_doubted_at_turn = -1
 
+    async def _close_after_goodbye() -> None:
+        """Waits for the goodbye to start and to finish playing, then closes the call."""
+
+        async def until(speaking: bool, limit: float) -> None:
+            end = time.monotonic() + limit
+            while (session.agent_state == "speaking") is not speaking and time.monotonic() < end:
+                await asyncio.sleep(0.05)
+
+        await until(False, GOODBYE_PLAYOUT_TIMEOUT_S)  # words said together with the tool call
+        await until(True, GOODBYE_START_TIMEOUT_S)
+        await until(False, GOODBYE_PLAYOUT_TIMEOUT_S)
+        await asyncio.sleep(GOODBYE_GRACE_S)
+        session.shutdown()
+
     async def _end_call(ctx: RunContext) -> str:
         nonlocal end_call_blocked_at_turn, end_call_doubted_at_turn
         if desk.active:
@@ -1319,9 +1437,14 @@ async def entrypoint(ctx: JobContext) -> None:
         # The goodbye may be one turn back ("thank you so much" ... "so the call never ends?"), or only in
         # the other speech to text's words (the model's transcript said "But" for "bye").
         if not sounds_like_goodbye(
-            last_visitor_text["text"], last_visitor_text["previous"], agent.heard_recently(HEARD_FOR_GOODBYE_S)
+            last_visitor_text["text"],
+            last_visitor_text["previous"],
+            agent.heard_recently(HEARD_FOR_GOODBYE_S),
+            heard_now["text"],
         ):
             logger.info("end_call refused: the visitor did not say goodbye")
+            if gemini and (session.agent_state == "speaking" or time.monotonic() - agent_spoke_at["t"] < 3):
+                raise llm.StopResponse()  # it already said something with the call; now it waits for them
             return "Not ended: the visitor has not said goodbye. Don't end the conversation; answer what they said."
         if goodbye_is_doubtful(last_visitor_text["text"]) and end_call_doubted_at_turn != turns.user_turns:
             end_call_doubted_at_turn = turns.user_turns
@@ -1343,9 +1466,13 @@ async def entrypoint(ctx: JobContext) -> None:
         logger.info("agent is ending the conversation")
         # The goodbye is spoken on this same speech handle; close once it has played. The room is
         # deleted on close, so the widget shows the conversation as ended.
-        ctx.speech_handle.add_done_callback(
-            lambda _: asyncio.get_running_loop().call_later(GOODBYE_GRACE_S, session.shutdown)
-        )
+        if gemini:
+            # Gemini speaks after a tool in a new reply, not on this speech handle.
+            _keep_task(asyncio.ensure_future(_close_after_goodbye()), "closing after the goodbye")
+        else:
+            ctx.speech_handle.add_done_callback(
+                lambda _: asyncio.get_running_loop().call_later(GOODBYE_GRACE_S, session.shutdown)
+            )
         return (
             "Say a short, warm goodbye in one sentence, the way a person would (for example: \"Thanks for "
             "calling, have a great day!\"). Don't talk about ending, closing or sending off the call."
@@ -1375,13 +1502,21 @@ async def entrypoint(ctx: JobContext) -> None:
         return True
 
     agent = TalkfrontAgent(
-        instructions=runtime.agent.system_prompt,
-        tools=[*build_tools(api, runtime, turns, draft, page=(page, _send_point) if page else None), end_call],
-        api=api,
+        instructions=prompt,
+        tools=[
+            t
+            for t in (
+                *build_tools(api, runtime, turns, draft, (page, _send_point) if page else None, live=live is not None),
+                end_call,
+            )
+            if not (knows_everything and t.info.name == "search_knowledge")
+        ],
+        api=None if knows_everything else api,
         conversation_id=runtime.conversation_id,
         realtime=realtime,
         echo=echo if runtime.mode == "voice" else None,
         no_dashes=runtime.agent.no_dashes,
+        no_hindi_script=no_hindi_script,
     )
     agent.on_echo = _on_echo
     agent.taken_over = lambda: desk.active
@@ -1399,7 +1534,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 if not page.update(raw):
                     return
                 try:
-                    await agent.update_instructions(instructions_with_page(runtime.agent.system_prompt, page))
+                    await agent.update_instructions(instructions_with_page(prompt, page))
                     logger.info("page updated: %d elements", len(page.elements))
                 except Exception as e:
                     logger.warning("could not update the page in the instructions: %s", type(e).__name__)
@@ -1426,6 +1561,8 @@ async def entrypoint(ctx: JobContext) -> None:
         return
 
     transcript.start()
+    if no_hindi_script:
+        gemini_live.romanize_transcripts(agent.realtime_llm_session)
     # Voice: take the agent's own voice out of the visitor's microphone (aec.py) before voice detection,
     # speech to text, the realtime model and live captions hear it.
     echo_free: aec.EchoCancelledInput | None = None
@@ -1437,7 +1574,18 @@ async def entrypoint(ctx: JobContext) -> None:
             session.input.audio = echo_free
         except Exception as e:
             logger.warning("echo cancellation not started: %s", e)
-    if realtime and realtime_turn_spec() == "livekit" and not gate_interruptions(session, echo):
+    if gemini and echo_free is not None:
+        meter = gemini_live.SpeechMeter()
+
+        def _hear_visitor(frame: rtc.AudioFrame) -> None:
+            if meter.hear(frame):
+                _touch(by_user=True)
+
+        echo_free.listeners.append(_hear_visitor)
+        gate = gemini_live.EchoGate()
+        session.on("agent_state_changed", lambda ev: gate.set_speaking(ev.new_state == "speaking", time.monotonic()))
+        session.input.audio = gemini_live.gated_input(echo_free, gate, lambda: canceller.engaged)
+    if realtime and not gemini and realtime_turn_spec() == "livekit" and not gate_interruptions(session, echo):
         logger.warning("interruption gate not installed: the agent's echo may cut its replies")
 
     # Replies go to the visitor RoomIO is linked to, so wait for that link before greeting. If the
@@ -1460,7 +1608,7 @@ async def entrypoint(ctx: JobContext) -> None:
     # Live inbox: commands from the web app when a team member takes the conversation over.
     ctx.room.on("data_received", _on_staff_data)
 
-    if realtime and features.live_captions:
+    if realtime and not gemini and features.live_captions:  # Gemini writes the visitor's words down itself
         stt_language = runtime.agent.stt.language
         caption_frames: asyncio.Queue[rtc.AudioFrame] | None = None
         if echo_free is not None:
@@ -1524,6 +1672,8 @@ async def entrypoint(ctx: JobContext) -> None:
         )
     elif greeting:
         voice = runtime.agent.voice.realtime_voice
+        if gemini:
+            voice = f"{greeting_cache.GEMINI}{gemini_live.voice_for(voice)}"
         audio = greeting_cache.cached(voice, greeting) if realtime and features.greeting_audio else None
         if audio is not None:
             # Ready-made audio: the visitor hears the greeting at once instead of after the model
@@ -1551,7 +1701,11 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         logger.info("max duration of %ds reached, saying goodbye", limit)
         try:
-            handle = speak(GOODBYE_TEXT, allow_interruptions=False)
+            handle = speak_naturally(
+                "The time limit of this call is reached. Say so kindly in one short sentence and say goodbye.",
+                GOODBYE_TEXT,
+                allow_interruptions=False,
+            )
             await asyncio.wait_for(handle.wait_for_playout(), GOODBYE_PLAYOUT_TIMEOUT_S)
         except Exception as e:  # the session may already be closing
             logger.warning("goodbye was not delivered: %s", e)
@@ -1581,13 +1735,22 @@ async def entrypoint(ctx: JobContext) -> None:
             idle = now - activity["any"]
             if checked_in_at is None and idle >= check_in_after:
                 checked_in_at = now
-                speak(STILL_THERE_TEXT)
-            elif checked_in_at is not None and idle >= end_after:
+                speak_naturally(
+                    "The visitor has been quiet for a while. Check in casually, in a few words, like a person "
+                    'on the phone would ("hey, you still there?").',
+                    STILL_THERE_TEXT,
+                )
+            elif checked_in_at is not None and min(idle, now - checked_in_at) >= end_after:
                 if not end_reason.set("visitor_left"):
                     return
                 logger.info("visitor idle; ending the conversation")
                 try:
-                    handle = speak(IDLE_GOODBYE_TEXT, allow_interruptions=False)
+                    handle = speak_naturally(
+                        "They still haven't said anything. Say in one short, kind sentence that you'll let them go "
+                        "and that they can come back any time.",
+                        IDLE_GOODBYE_TEXT,
+                        allow_interruptions=False,
+                    )
                     await asyncio.wait_for(handle.wait_for_playout(), GOODBYE_PLAYOUT_TIMEOUT_S)
                 except Exception as e:  # the session may already be closing
                     logger.warning("idle goodbye was not delivered: %s", e)

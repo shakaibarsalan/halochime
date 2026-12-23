@@ -9,7 +9,7 @@ platform owner) connects an outside account; those are marked "needs".
 - [x] Agent setup: name, persona, business rules, greeting, language, voice (plus launcher icon, theme, dark mode)
 - [x] Knowledge: paste text/FAQ, add a web page URL, upload .txt/.md and PDF
 - [x] Widget: one script tag, voice + text, live captions, brand colour, allowed domains (plus a switch/hide/show API)
-- [x] Voice engine: LiveKit room, OpenAI realtime voice (Deepgram + an LLM as the backup path), interruptions, turn detection, server-side echo cancellation, instant greeting
+- [x] Voice engine: LiveKit room, Gemini Live or OpenAI realtime voice (Deepgram + an LLM as the backup path), interruptions, turn detection, server-side echo cancellation, instant greeting
 - [x] Conversations: transcript, summary, page the visitor was on
 - [x] Handoff: "leave a message" captured as a lead, emailed to the business
 - [x] Wallet: free trial minutes, usage per conversation; top-up is "Request minutes" with a payment link sent by hand (Stripe checkout not built)

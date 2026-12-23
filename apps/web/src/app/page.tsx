@@ -523,7 +523,12 @@ export default function LandingPage() {
               </Link>
             ))}
           </nav>
-          <p className="text-xs text-white/50">© {year} Halochime</p>
+          <p className="text-xs text-white/50">
+            © {year} Halochime · Built by{" "}
+            <a href="https://shakaib.dev/" target="_blank" rel="author noopener" className="rounded hover:text-white">
+              Shakaib Arsalan
+            </a>
+          </p>
         </div>
       </footer>
     </div>

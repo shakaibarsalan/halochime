@@ -1,14 +1,15 @@
 """Ready-made audio for the agent's greeting, so a realtime call starts talking at once.
 
 A realtime model has to be asked to say the greeting and then speaks it, about two seconds after
-the visitor joins. The greeting is the same on every call, so its audio is made once with OpenAI's
-speech API in the agent's own voice and kept on disk; later calls play it straight away. The first
-call with a new greeting (or after a restart) still asks the model, and the audio is made meanwhile.
+the visitor joins. The greeting is the same on every call, so its audio is made once with the speech
+API of the call's own voice (OpenAI, or Gemini for "gemini:<voice>") and kept on disk; later calls play
+it straight away. The first call with a new greeting still asks the model, and the audio is made meanwhile.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import logging
@@ -24,6 +25,12 @@ logger = logging.getLogger("talkfront.greeting")
 TTS_URL = "https://api.openai.com/v1/audio/speech"
 TTS_MODEL = "gpt-4o-mini-tts"
 TTS_INSTRUCTIONS = "Warm, friendly and natural, like a helpful person answering a call."
+# Voices of Gemini Live calls are named "gemini:<voice>" here, so both kinds share one cache.
+GEMINI = "gemini:"
+# In square brackets before the text: anything else is read out loud with the greeting.
+GEMINI_STYLE = "[warm, relaxed, smiling, like a real person picking up the phone]"
+GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+GEMINI_TTS_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent"
 SAMPLE_RATE = 24000  # OpenAI's "pcm" format: 24 kHz, 16-bit, mono
 FRAME_SAMPLES = 480  # 20 ms
 TTS_TIMEOUT_S = 20
@@ -38,7 +45,8 @@ def cache_dir() -> Path:
 
 
 def _key(voice: str, text: str) -> str:
-    return hashlib.sha256(f"{TTS_MODEL}|{voice}|{TTS_INSTRUCTIONS}|{text}".encode()).hexdigest()[:32]
+    model, style = (GEMINI_TTS_MODEL, GEMINI_STYLE) if voice.startswith(GEMINI) else (TTS_MODEL, TTS_INSTRUCTIONS)
+    return hashlib.sha256(f"{model}|{voice}|{style}|{text}".encode()).hexdigest()[:32]
 
 
 def cached(voice: str, text: str) -> bytes | None:
@@ -53,29 +61,49 @@ def cached(voice: str, text: str) -> bytes | None:
 def make_in_background(voice: str, text: str) -> None:
     """Starts making the greeting's audio for later calls (once per greeting per process)."""
     key = _key(voice, text)
-    if key in _making or not os.environ.get("OPENAI_API_KEY"):
+    if key in _making or not os.environ.get("GEMINI_API_KEY" if voice.startswith(GEMINI) else "OPENAI_API_KEY"):
         return
     _making[key] = asyncio.ensure_future(_make(voice, text, key))
 
 
+def _request(voice: str, text: str) -> tuple[str, dict[str, str], dict[str, object]]:
+    """URL, headers and body that make `text` as 24 kHz, 16-bit, mono speech in `voice`."""
+    if voice.startswith(GEMINI):
+        speech = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice.removeprefix(GEMINI)}}}
+        return (
+            GEMINI_TTS_URL,
+            {"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+            {
+                "contents": [{"parts": [{"text": f"{GEMINI_STYLE} {text}"}]}],
+                "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": speech},
+            },
+        )
+    return (
+        TTS_URL,
+        {"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
+        {
+            "model": TTS_MODEL,
+            "voice": voice,
+            "input": text,
+            "instructions": TTS_INSTRUCTIONS,
+            "response_format": "pcm",
+        },
+    )
+
+
 async def _make(voice: str, text: str, key: str) -> None:
     try:
+        url, headers, body = _request(voice, text)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TTS_TIMEOUT_S)) as http:
-            async with http.post(
-                TTS_URL,
-                headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
-                json={
-                    "model": TTS_MODEL,
-                    "voice": voice,
-                    "input": text,
-                    "instructions": TTS_INSTRUCTIONS,
-                    "response_format": "pcm",
-                },
-            ) as resp:
+            async with http.post(url, headers=headers, json=body) as resp:
                 if resp.status != 200:
                     logger.warning("greeting audio not made: HTTP %s", resp.status)
                     return
-                data = await resp.read()
+                if voice.startswith(GEMINI):
+                    parts = (await resp.json())["candidates"][0]["content"]["parts"]
+                    data = b"".join(base64.b64decode(p["inlineData"]["data"]) for p in parts if "inlineData" in p)
+                else:
+                    data = await resp.read()
         if not data or len(data) > MAX_AUDIO_BYTES:
             return
         folder = cache_dir()

@@ -82,6 +82,13 @@ with 401 otherwise. These routes are never called by browsers, so no CORS.
 - `runtime` also says `pageGuide: true` (page guide on) and `helpOffer: { reason, message, opener }` (the
   visitor came from the help bubble; voice calls start with `opener` instead of the greeting). Both absent
   when off.
+- `runtime.agent.live: { prompt, knowledgeComplete }` (voice conversations with a realtime voice): the
+  prompt realtime voices run with instead of `systemPrompt` (`buildLivePrompt`), written for talking like a
+  person. With `knowledgeComplete` the whole knowledge base (up to 28,000 characters) is inside, and the
+  agent gets no `search_knowledge` tool: it answers at once.
+- Realtime voices: the agent takes the first healthy one of `REALTIME_ENGINES` (default `gemini,openai`),
+  else the classic pipeline. Gemini Live needs `GEMINI_API_KEY` (agent and web, so the widget's greeting has
+  the same voice); `GEMINI_LIVE_WORKSPACES` limits it to some workspace ids, on both sides.
 - `runtime.agent.noDashes: true` when the agent's "No dashes in replies" switch is on (column
   `agents.no_dashes`, off by default): the agent turns em dashes and spaced en dashes in its replies into
   commas, in the text the visitor sees and in the saved transcript (apps/agent/src/talkfront_agent/dashes.py).

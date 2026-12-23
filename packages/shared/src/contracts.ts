@@ -187,6 +187,11 @@ export const RuntimeConfig = z.object({
     }),
     maxDurationSec: z.number().int().positive(),
     handoffEnabled: z.boolean(),
+    /**
+     * What realtime voices run with instead of systemPrompt: written for talking like a person, with the
+     * whole knowledge base inside when it fits (knowledgeComplete; the agent then has no search tool).
+     */
+    live: z.object({ prompt: z.string(), knowledgeComplete: z.boolean() }).optional(),
     /** "No dashes in replies" is on: em dashes and spaced en dashes in replies become commas. Absent = off. */
     noDashes: z.boolean().optional(),
   }),
