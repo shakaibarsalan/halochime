@@ -245,3 +245,31 @@ def test_visitor_staff_and_notice_lines_are_sent_quickly() -> None:
 
     sent = asyncio.run(run())
     assert sent == [["assistant", "staff", "system"], ["user"]]
+
+
+def test_a_reply_the_model_starts_by_itself_is_stopped_while_the_team_has_the_call():
+    """23 Dec: Gemini answers on its own, and it answered the visitor while a team member was talking."""
+    from types import SimpleNamespace as N
+
+    from talkfront_agent.takeover import keep_ai_silent
+
+    handlers, stopped, active = {}, [], {"now": True}
+    keep_ai_silent(N(on=lambda name, fn: handlers.setdefault(name, fn)), lambda: active["now"])
+
+    def created(who, user_initiated):
+        handle = N(interrupt=lambda force: stopped.append(who))
+        handlers["speech_created"](N(speech_handle=handle, user_initiated=user_initiated))
+
+    created("the team's words", True)
+    created("the AI's own answer", False)
+    active["now"] = False
+    created("an answer after the hand back", False)
+    assert stopped == ["the AI's own answer"]
+
+
+def test_the_hand_back_repeats_the_visitors_words_when_the_answer_was_not_heard():
+    from talkfront_agent.takeover import released_note_for_model
+
+    note = released_note_for_model(unheard="Does it work with Shopify?")
+    assert note.startswith(released_note_for_model())
+    assert '"Does it work with Shopify?"' in note and "from the beginning" in note

@@ -74,11 +74,12 @@ from .takeover import (
     joined_line_for_team,
     joined_note_for_model,
     joined_text,
+    keep_ai_silent,
     parse_staff_command,
     released_note_for_model,
 )
 from .roman import romanize, romanize_stream
-from .page_guide import TOPIC_PAGE, TOPIC_POINT, PageContext, instructions_with_page, read_capped
+from .page_guide import TOPIC_PAGE, TOPIC_POINT, PageContext, instructions_with_page, page_section, read_capped
 from .tools import build_tools, search_formatted
 from .transcript import TranscriptBuffer, describe_tool_call
 
@@ -154,6 +155,24 @@ def _groq_llm(model: str, temperature: float) -> groq.LLM:
     return groq.LLM(model=model, temperature=temperature, reasoning_effort=effort, max_retries=0)  # type: ignore[arg-type]
 
 
+def one_system_message(chat_ctx: llm.ChatContext) -> llm.ChatContext:
+    """The same conversation with every system message joined into the first, in order."""
+    system = [i for i in chat_ctx.items if isinstance(i, llm.ChatMessage) and i.role in ("system", "developer")]
+    if len(system) < 2:
+        return chat_ctx
+    first = llm.ChatMessage(role="system", content=["\n\n".join(i.text_content or "" for i in system)])
+    rest = {id(i) for i in system[1:]}
+    return llm.ChatContext(items=[first if i is system[0] else i for i in chat_ctx.items if id(i) not in rest])
+
+
+class GeminiLLM(openai.LLM):
+    """Gemini's OpenAI endpoint keeps only the last system message. The knowledge note of a turn then replaced
+    the whole prompt: no business rules, no persona, no way to take a message (seen 23 Dec)."""
+
+    def chat(self, *, chat_ctx: llm.ChatContext, **kwargs):  # type: ignore[no-untyped-def, override]
+        return super().chat(chat_ctx=one_system_message(chat_ctx), **kwargs)
+
+
 def _llm_for(provider: str, model: str, temperature: float) -> llm.LLM:
     if provider == "groq":
         return _groq_llm(model, temperature)
@@ -161,7 +180,7 @@ def _llm_for(provider: str, model: str, temperature: float) -> llm.LLM:
         # Reads OPENAI_API_KEY. No retries: on an error the fallback moves to the next model at once.
         return openai.LLM(model=model, temperature=temperature, max_retries=0)  # type: ignore[call-arg]
     if provider == "gemini":
-        return openai.LLM(
+        return GeminiLLM(
             model=model,
             api_key=os.environ["GEMINI_API_KEY"],
             base_url=GEMINI_OPENAI_BASE_URL,
@@ -1071,7 +1090,7 @@ async def entrypoint(ctx: JobContext) -> None:
         if live is None:
             return speak(fixed, allow_interruptions=allow_interruptions)
         return session.generate_reply(
-            instructions=f"(Note for you, not said by the visitor.) {what} Use the language of this call. Say only that."
+            instructions=f"{what} Speak the language of this call. Say just that one line."
         )
 
     turns = TurnCounter()
@@ -1219,7 +1238,7 @@ async def entrypoint(ctx: JobContext) -> None:
         """Adds a line to the model's chat history (it reads it once the AI answers again)."""
         if gemini and role == "system":
             # Gemini Live takes no system lines in the history.
-            role, text = "user", f"(Note for you, not said by the visitor: {text})"
+            role, text = "user", gemini_live.note(text)
         async with history_lock:
             updated = agent.chat_ctx.copy()
             updated.add_message(role=role, content=text)  # type: ignore[arg-type]
@@ -1232,6 +1251,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # The visitor wrote or said something since the team member's last message (answered after hand back).
     unanswered = {"visitor": False}
+    left_open = {"text": ""}  # Gemini: what they said
 
     async def _keep_visitor_line(text: str) -> None:
         """A visitor message the AI does not answer because a team member has the conversation: saved,
@@ -1286,7 +1306,11 @@ async def entrypoint(ctx: JobContext) -> None:
         transcript.add("system", text, time.time())
         _tell_widget(TOPIC_NOTICE, {"type": "left", "text": text})
         # A visitor message the team member left unanswered gets the AI's answer now.
-        _remember_soon("system", released_note_for_model(), answer_after=unanswered["visitor"])
+        if gemini and unanswered["visitor"] and end_reason.value is None:
+            # Gemini has already written an answer that nobody heard, and would carry on in the middle of it.
+            session.generate_reply(instructions=released_note_for_model(unheard=left_open["text"]))
+        else:
+            _remember_soon("system", released_note_for_model(), answer_after=unanswered["visitor"])
         unanswered["visitor"] = False
         if auto:
             _keep_task(asyncio.ensure_future(api.release_takeover(meta.conversation_id)), "takeover release report")
@@ -1353,7 +1377,7 @@ async def entrypoint(ctx: JobContext) -> None:
             if item.role == "user" and realtime and ended > last_speech_end["used"]:
                 created_at = min(created_at, ended)
                 last_speech_end["used"] = ended
-            if item.role == "user" and desk.active:
+            if item.role == "user" and desk.active and not gemini:  # Gemini: see _on_heard, this comes late
                 unanswered["visitor"] = True
             # A team member's words spoken by the agent's voice were saved as "staff" already.
             staff_words = item.role == "assistant" and desk.claim_spoken()
@@ -1374,6 +1398,9 @@ async def entrypoint(ctx: JobContext) -> None:
             if (ev.transcript or "").strip():
                 _touch(by_user=True)
                 heard_now["text"] = ev.transcript.strip()
+                if desk.active and not ev.is_final:
+                    unanswered["visitor"] = True
+                    left_open["text"] = heard_now["text"]
 
         @session.on("error")
         def _on_voice_error(ev) -> None:  # type: ignore[no-untyped-def]
@@ -1427,6 +1454,9 @@ async def entrypoint(ctx: JobContext) -> None:
         if desk.active:
             logger.info("end_call refused: a team member has the conversation")
             return "Not ended: a person from the team is talking with the visitor now. Say nothing."
+        if end_reason.value in ("visitor_left", "max_duration"):
+            # Asked for the last words of a call that is closing, Gemini sometimes calls this first.
+            return "The call is closing by itself now. Say the one short goodbye you were asked for, and use no tool."
         # A message the visitor wanted to leave must not be lost: refuse once per visitor turn while
         # it is prepared but unsent. If they say they don't want it, the next call ends the conversation.
         # Realtime: the words that prompted this may not be transcribed yet; give them a moment.
@@ -1520,6 +1550,8 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     agent.on_echo = _on_echo
     agent.taken_over = lambda: desk.active
+    if realtime:
+        keep_ai_silent(session, lambda: desk.active)
     agent.on_held_turn = _keep_visitor_line
 
     if page is not None:
@@ -1534,7 +1566,10 @@ async def entrypoint(ctx: JobContext) -> None:
                 if not page.update(raw):
                     return
                 try:
-                    await agent.update_instructions(instructions_with_page(prompt, page))
+                    if gemini:  # the prompt can't change during a call, so the page comes as a note
+                        await _remember("system", page_section(page))
+                    else:
+                        await agent.update_instructions(instructions_with_page(prompt, page))
                     logger.info("page updated: %d elements", len(page.elements))
                 except Exception as e:
                     logger.warning("could not update the page in the instructions: %s", type(e).__name__)
@@ -1561,6 +1596,8 @@ async def entrypoint(ctx: JobContext) -> None:
         return
 
     transcript.start()
+    if gemini:
+        gemini_live.send_notes_as_system(agent.realtime_llm_session)
     if no_hindi_script:
         gemini_live.romanize_transcripts(agent.realtime_llm_session)
     # Voice: take the agent's own voice out of the visitor's microphone (aec.py) before voice detection,
@@ -1702,10 +1739,13 @@ async def entrypoint(ctx: JobContext) -> None:
         logger.info("max duration of %ds reached, saying goodbye", limit)
         try:
             handle = speak_naturally(
-                "The time limit of this call is reached. Say so kindly in one short sentence and say goodbye.",
+                "The time limit of this call is reached. Say so kindly in one short sentence and say goodbye. "
+                "The call then closes by itself, so use no tool.",
                 GOODBYE_TEXT,
                 allow_interruptions=False,
             )
+            if gemini:
+                return await _close_after_goodbye()
             await asyncio.wait_for(handle.wait_for_playout(), GOODBYE_PLAYOUT_TIMEOUT_S)
         except Exception as e:  # the session may already be closing
             logger.warning("goodbye was not delivered: %s", e)
@@ -1747,10 +1787,12 @@ async def entrypoint(ctx: JobContext) -> None:
                 try:
                     handle = speak_naturally(
                         "They still haven't said anything. Say in one short, kind sentence that you'll let them go "
-                        "and that they can come back any time.",
+                        "and that they can come back any time. The call then closes by itself, so use no tool.",
                         IDLE_GOODBYE_TEXT,
                         allow_interruptions=False,
                     )
+                    if gemini:
+                        return await _close_after_goodbye()
                     await asyncio.wait_for(handle.wait_for_playout(), GOODBYE_PLAYOUT_TIMEOUT_S)
                 except Exception as e:  # the session may already be closing
                     logger.warning("idle goodbye was not delivered: %s", e)

@@ -20,7 +20,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 # Server -> agent commands.
 TOPIC_STAFF = "tf.staff"
@@ -102,14 +102,33 @@ def joined_note_for_model() -> str:
     )
 
 
-def released_note_for_model() -> str:
-    return (
+def released_note_for_model(unheard: str = "") -> str:
+    """`unheard`: the visitor's last words, when the model wrote an answer to them that was never played."""
+    note = (
         "The person from the team has left the conversation and you are answering again. "
         "Everything they told the visitor is above, as your replies: stand by it, don't repeat it, and carry "
         "on helping the visitor from there. If the visitor said something the team member did not answer, "
         "answer that now. Don't say that the team member left or mention them by name (the visitor already "
         "saw a notice): just continue naturally, e.g. \"I'm here to help. What else can I do for you?\""
     )
+    if not unheard:
+        return note
+    return (
+        f"{note} The visitor heard none of what you said while the team member was there. Their last words "
+        f'were: "{unheard}". Answer them now from the beginning, in full sentences.'
+    )
+
+
+def keep_ai_silent(session: Any, taken_over: Callable[[], bool]) -> None:
+    """Realtime voices that decide themselves when the visitor has finished (Gemini) answer on their own, so
+    the check before a reply never runs. While the team has the conversation such an answer is stopped before
+    its first sound. Words the agent is asked to say (the team's own messages) are not touched."""
+
+    def on_speech(ev: Any) -> None:
+        if taken_over() and not ev.user_initiated:
+            ev.speech_handle.interrupt(force=True)
+
+    session.on("speech_created", on_speech)
 
 
 class StaffDesk:

@@ -223,3 +223,33 @@ def test_a_phone_number_that_was_cut_is_asked_for_again_once():
     assert "Prepared, not sent yet" in ask("03001234567") and draft.pending
     assert "only 6 digits" in ask("123456")
     assert "Prepared" in ask("123456")  # they said that is all of it
+
+
+def test_what_the_agent_is_asked_to_say_is_never_sent_as_its_own_words():
+    """23 Dec: sent as the model's own words, Gemini read the note for a quiet visitor out loud."""
+    from types import SimpleNamespace as N
+
+    sent = []
+
+    class Session:
+        def _send_client_event(self, event):
+            sent.append(event)
+
+        def generate_reply(self, *, instructions=None):
+            turns = [N(role="model", parts=[N(text=instructions)])] if instructions else []
+            self._send_client_event(N(turns=turns, turn_complete=True))
+            return "reply"
+
+    session = Session()
+    gemini_live.send_notes_as_system(session)
+
+    assert session.generate_reply(instructions="Check in casually.") == "reply"
+    turn = sent[0].turns[0]
+    assert (turn.role, turn.parts[0].text) == ("user", gemini_live.note("Check in casually."))
+
+    session.generate_reply()
+    assert sent[1].turns == []
+
+    # The agent's real words in the history stay its own.
+    session._send_client_event(N(turns=[N(role="model", parts=[N(text="Hi, I'm Tara.")])]))
+    assert (sent[2].turns[0].role, sent[2].turns[0].parts[0].text) == ("model", "Hi, I'm Tara.")

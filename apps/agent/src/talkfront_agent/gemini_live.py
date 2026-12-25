@@ -259,6 +259,38 @@ def romanize_transcripts(session: Any) -> None:
     session.emit = without_hindi
 
 
+def note(text: str) -> str:
+    """A line for the model that the visitor did not say, in the form it follows instead of reading out."""
+    return f"[System message, not the visitor speaking] {text}"
+
+
+def send_notes_as_system(session: Any) -> None:
+    """The plugin sends the instructions of a reply as words the model itself has just said. Gemini then
+    carries on from them: asked to check in on a quiet visitor, it read parts of the note out loud in most
+    tries. Sent as a marked message from the visitor's side, it says the line and nothing else."""
+    generate_reply, send = session.generate_reply, session._send_client_event
+    asking = False
+
+    def send_event(event: Any) -> None:
+        if asking:
+            for turn in getattr(event, "turns", None) or ():
+                if turn.role == "model":
+                    turn.role = "user"
+                    turn.parts[0].text = note(turn.parts[0].text)
+        send(event)
+
+    def ask(**kwargs: Any) -> Any:
+        nonlocal asking
+        asking = True  # generate_reply sends before it returns, so nothing else can be sent in between
+        try:
+            return generate_reply(**kwargs)
+        finally:
+            asking = False
+
+    session._send_client_event = send_event
+    session.generate_reply = ask
+
+
 def build_model(voice: str, vocabulary: Sequence[str] = ()):  # type: ignore[no-untyped-def]
     from google.genai import types
     from livekit.plugins import google
